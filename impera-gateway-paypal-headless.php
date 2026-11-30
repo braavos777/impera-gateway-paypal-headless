@@ -60,6 +60,9 @@ register_activation_hook(__FILE__, [$coreSetup, 'activation']);
 register_deactivation_hook(__FILE__, [$coreSetup, 'deactivation']);
 register_uninstall_hook(__FILE__, [CoreSetupPlugin::class, 'uninstall']);
 
+// 1.1.0: the plain shop key of the settings is stored encrypted (works once).
+add_action('plugins_loaded', [\ImperaPayPalHl\Core\Support\ShopKey::class, 'maybeUpgrade']);
+
 /**
  * RUNNING THE PLUGIN
  */

@@ -7,56 +7,53 @@ declare(strict_types=1);
 
 namespace ImperaPayPalHl\Core\Support;
 
+use ImperaPayPalHl\Core\ShopConnect\ConnectionString;
+use ImperaPayPalHl\Core\ShopConnect\SecretBox;
+use ImperaPayPalHl\Core\ShopConnect\Signature;
+use InvalidArgumentException;
 use WP_Error;
 use WP_REST_Request;
 
 /**
- * This shop's own key for the proxy: a key id and a secret, issued on the
- * proxy's "Shop keys" page for this shop and this gateway only.
+ * This shop's key for its one proxy: the proxy domain, a key id and a secret,
+ * all from the connection string issued for this shop on that proxy
+ * (contract v1, 3.2). This gateway has one proxy, no rotating pool.
  *
- * It replaces the key that used to be built into the plugin and shared by every
- * shop. Without it the gateway is not offered at the checkout - there is no
- * built-in fallback.
+ * Stored in the gateway settings row: proxy_domain, shop_key_id and
+ * shop_key_secret_enc - the secret encrypted (ShopConnect\SecretBox), never
+ * shown again once saved.
  *
- * Source: the wp-config constants IMPERA_PPH_KEY_ID / IMPERA_PPH_SECRET if
- * defined (a deployment decision the admin screen does not override),
- * otherwise the gateway settings fields shop_key_id / shop_key_secret.
- *
- * Signature protocol v1 - must match SignedRequest on the proxy byte for byte:
- * headers X-Key-Id, X-Timestamp, X-Request-Id, X-Signature, where the signature
- * is HMAC-SHA256 under the secret of
- *     "v1\n" METHOD "\n" rest_route "\n" timestamp "\n" request_id "\n" sha256_hex(body)
- * The body is encoded once and exactly those bytes are signed and sent.
+ * Signature protocol v1 lives in Core\ShopConnect\Signature (a copy of
+ * admin-p/packages/shop-connect), byte for byte as SignedRequest on the proxy.
  */
 final class ShopKey
 {
-    public const VERSION = 'v1';
+    /** Gateway code of the proxy (contract v1, 1): a connection string for another gateway is refused. */
+    public const GATEWAY = 'paypal_redirect';
 
-    public const MAX_SKEW = 300;
+    /** Label of the at-rest encryption key of the secret. */
+    public const SECRET_INFO = 'impera-gateway-paypal-headless/shop-key-secret-v1';
 
     private const REPLAY_PREFIX = 'impera_pph_rid_';
 
+    private const DB_VERSION = '1.1.0';
+
+    private const DB_VERSION_OPTION = '_impera_pph_db_version';
+
     public static function keyId(): string
     {
-        if (defined('IMPERA_PPH_KEY_ID') && trim((string) constant('IMPERA_PPH_KEY_ID')) !== '') {
-            return trim((string) constant('IMPERA_PPH_KEY_ID'));
-        }
-
         return trim((string) (self::settings()['shop_key_id'] ?? ''));
     }
 
     public static function secret(): string
     {
-        if (defined('IMPERA_PPH_SECRET') && trim((string) constant('IMPERA_PPH_SECRET')) !== '') {
-            return trim((string) constant('IMPERA_PPH_SECRET'));
-        }
-
-        return trim((string) (self::settings()['shop_key_secret'] ?? ''));
+        return SecretBox::decrypt((string) (self::settings()['shop_key_secret_enc'] ?? ''), self::SECRET_INFO);
     }
 
     public static function isConfigured(): bool
     {
-        return preg_match('/^mk_[a-f0-9]{16}$/', self::keyId()) === 1 && strlen(self::secret()) >= 32;
+        return preg_match(ConnectionString::KEY_ID_PATTERN, self::keyId()) === 1
+            && strlen(self::secret()) >= ConnectionString::MIN_SECRET_LENGTH;
     }
 
     /**
@@ -66,7 +63,7 @@ final class ShopKey
     public static function post(string $url, array $payload, int $timeout = 45): array|WP_Error
     {
         if (!self::isConfigured()) {
-            return new WP_Error('impera_no_shop_key', 'The shop key for the proxy is not configured.');
+            return new WP_Error('impera_no_shop_key', 'The shop key for the proxy is not configured: paste the connection string in the gateway settings.');
         }
 
         $body = (string) wp_json_encode($payload);
@@ -74,26 +71,9 @@ final class ShopKey
         return wp_remote_post($url, [
             'sslverify' => true,
             'timeout'   => $timeout,
-            'headers'   => self::headers('POST', self::routeOf($url), $body),
+            'headers'   => Signature::headers(self::keyId(), self::secret(), 'POST', Signature::routeOf($url), $body, self::pluginTag()),
             'body'      => $body,
         ]);
-    }
-
-    /**
-     * @return array<string, string>
-     */
-    public static function headers(string $method, string $route, string $body): array
-    {
-        $timestamp = (string) time();
-        $requestId = wp_generate_uuid4();
-
-        return [
-            'Content-Type' => 'application/json',
-            'X-Key-Id'     => self::keyId(),
-            'X-Timestamp'  => $timestamp,
-            'X-Request-Id' => $requestId,
-            'X-Signature'  => self::sign($method, $route, $timestamp, $requestId, $body),
-        ];
     }
 
     /**
@@ -107,112 +87,95 @@ final class ShopKey
             return false;
         }
 
-        $keyId     = trim((string) $request->get_header('X-Key-Id'));
-        $timestamp = trim((string) $request->get_header('X-Timestamp'));
-        $requestId = trim((string) $request->get_header('X-Request-Id'));
-        $signature = trim((string) $request->get_header('X-Signature'));
+        $headers = [];
 
-        if (
-            !hash_equals(self::keyId(), $keyId)
-            || preg_match('/^\d{9,11}$/', $timestamp) !== 1
-            || abs(time() - (int) $timestamp) > self::MAX_SKEW
-            || preg_match('/^[A-Za-z0-9-]{16,64}$/', $requestId) !== 1
-            || $signature === ''
-        ) {
-            return false;
+        foreach (['X-Key-Id', 'X-Timestamp', 'X-Request-Id', 'X-Signature'] as $name) {
+            $headers[$name] = (string) $request->get_header($name);
         }
 
-        $expected = self::sign(
+        $keyId = Signature::verifyPush(
+            $headers,
             $request->get_method(),
             $request->get_route(),
-            $timestamp,
-            $requestId,
-            (string) $request->get_body()
+            (string) $request->get_body(),
+            static fn (string $keyId): string => hash_equals(self::keyId(), $keyId) ? self::secret() : ''
         );
 
-        if (!hash_equals($expected, $signature)) {
-            return false;
-        }
-
-        $replayKey = self::REPLAY_PREFIX . md5($keyId . '|' . $requestId);
-
-        if (get_transient($replayKey) !== false) {
-            return false;
-        }
-
-        set_transient($replayKey, 1, 2 * self::MAX_SKEW + 60);
-
-        return true;
-    }
-
-    public static function sign(string $method, string $route, string $timestamp, string $requestId, string $body): string
-    {
-        $payload = implode("\n", [
-            self::VERSION,
-            strtoupper($method),
-            $route,
-            $timestamp,
-            $requestId,
-            hash('sha256', $body),
-        ]);
-
-        return hash_hmac('sha256', $payload, self::secret());
+        return $keyId !== null && Signature::checkReplay(self::REPLAY_PREFIX, $keyId, trim($headers['X-Request-Id']));
     }
 
     /**
-     * The REST route out of "https://proxy/?rest_route=/ns/v1/path".
+     * X-Impera-Plugin: "<plugin code>/<version>", for reference only (contract v1, 2.4).
      */
-    public static function routeOf(string $url): string
+    public static function pluginTag(): string
     {
-        parse_str((string) parse_url($url, PHP_URL_QUERY), $params);
-
-        if (is_string($params['rest_route'] ?? null)) {
-            return $params['rest_route'];
-        }
-
-        // Pretty permalinks: /wp-json/ns/v1/path
-        $path = (string) parse_url($url, PHP_URL_PATH);
-        $pos  = strpos($path, '/wp-json/');
-
-        return $pos === false ? $path : substr($path, $pos + strlen('/wp-json'));
+        return IMPERA_PPH_PLUGIN_NAME . '/' . IMPERA_PPH_PLUGIN_VERSION;
     }
 
     /**
-     * Shows why the gateway is missing at the checkout: an enabled gateway
-     * without a shop key is hidden there.
+     * Parses a connection string into $settings (the gateway settings row
+     * being saved): proxy_domain, shop_key_id, shop_key_secret_enc.
+     *
+     * @throws InvalidArgumentException with ConnectionString's reason code
      */
-    public static function bootNotice(string $label): void
+    public static function applyConnection(array $settings, string $raw): array
     {
-        static $booted = false;
+        $connection = ConnectionString::parse($raw, self::GATEWAY);
 
-        if ($booted) {
+        $settings['proxy_domain']        = $connection->host;
+        $settings['shop_key_id']         = $connection->keyId;
+        $settings['shop_key_secret_enc'] = SecretBox::encrypt($connection->secret, self::SECRET_INFO);
+
+        unset($settings['shop_key_secret']);
+
+        return $settings;
+    }
+
+    /**
+     * 1.1.0: the plain shop key of the settings (a wp-config key wins, as it
+     * used to) is stored encrypted, and the plain secret leaves the settings.
+     * Runs on every request (plugins_loaded), works once.
+     */
+    public static function maybeUpgrade(): void
+    {
+        if (get_option(self::DB_VERSION_OPTION) === self::DB_VERSION) {
             return;
         }
 
-        $booted = true;
+        $settings = self::settings();
+        $keyId    = self::legacyValue('IMPERA_PPH_KEY_ID', $settings['shop_key_id'] ?? '');
+        $secret   = self::legacyValue('IMPERA_PPH_SECRET', $settings['shop_key_secret'] ?? '');
 
-        add_action('admin_notices', static function () use ($label): void {
-            if (!current_user_can('manage_woocommerce') || self::isConfigured()) {
-                return;
-            }
+        if ($secret !== '' && ($settings['shop_key_secret_enc'] ?? '') === '') {
+            $settings['shop_key_id']         = $keyId;
+            $settings['shop_key_secret_enc'] = SecretBox::encrypt($secret, self::SECRET_INFO);
+        }
 
-            if ((self::settings()['enabled'] ?? 'no') !== 'yes') {
-                return;
-            }
+        if (array_key_exists('shop_key_secret', $settings) || $secret !== '') {
+            unset($settings['shop_key_secret']);
+            update_option(self::settingsOption(), $settings);
+        }
 
-            printf(
-                '<div class="notice notice-error"><p><strong>%s</strong> %s <a href="%s">%s</a></p></div>',
-                esc_html($label . ':'),
-                esc_html('no shop key for the proxy is configured, so the gateway is hidden at the checkout. Issue a key on the proxy ("Shop keys") and enter the key id and secret.'),
-                esc_url(admin_url('admin.php?page=wc-settings&tab=checkout&section=' . IMPERA_PPH_GATEWAY_ID)),
-                esc_html('Open the gateway settings')
-            );
-        });
+        update_option(self::DB_VERSION_OPTION, self::DB_VERSION);
+    }
+
+    private static function legacyValue(string $constant, mixed $fromSettings): string
+    {
+        if (defined($constant) && trim((string) constant($constant)) !== '') {
+            return trim((string) constant($constant));
+        }
+
+        return trim(is_scalar($fromSettings) ? (string) $fromSettings : '');
+    }
+
+    private static function settingsOption(): string
+    {
+        return 'woocommerce_' . IMPERA_PPH_GATEWAY_ID . '_settings';
     }
 
     private static function settings(): array
     {
-        $settings = get_option('woocommerce_' . IMPERA_PPH_GATEWAY_ID . '_settings', []);
+        $settings = get_option(self::settingsOption(), []);
 
         return is_array($settings) ? $settings : [];
     }

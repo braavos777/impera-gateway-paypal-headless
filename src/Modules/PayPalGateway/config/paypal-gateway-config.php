@@ -31,28 +31,13 @@ return [
             'type'    => 'text',
             'default' => 'Continue to PayPal',
         ],
-        'proxy_domain'          => [
-            'title'       => 'Proxy domain <sup style="color: red">*</sup>',
-            'type'        => 'text',
-            'description' => 'Host of the proxy site that holds the PayPal credentials, for example <code>pay.example.com</code>. Required — without it the gateway cannot start a payment.',
-            'default'     => 'malythia.com',
-            'placeholder' => 'pay.example.com',
-            'custom_attributes' => [
-                'required'  => 'required'
-            ],
-        ],
-        'shop_key_id'           => [
-            'title'       => 'Shop key id <sup style="color: red">*</sup>',
-            'type'        => 'text',
-            'description' => 'Issued for this shop on the proxy ("Shop keys", gateway PayPal Redirect / Headless). Defining <code>IMPERA_PPH_KEY_ID</code> in <code>wp-config.php</code> overrides this field.',
+        'connection'            => [
+            'title'       => 'Proxy connection string <sup style="color: red">*</sup>',
+            'type'        => 'textarea',
+            'description' => 'Issued for this shop on the proxy (gateway PayPal Redirect / Headless). It carries the proxy domain and the shop key; the secret is stored encrypted and never shown again. Paste a new string only to change the proxy or its key.',
             'default'     => '',
-            'placeholder' => 'mk_…',
-        ],
-        'shop_key_secret'       => [
-            'title'       => 'Shop key secret <sup style="color: red">*</sup>',
-            'type'        => 'password',
-            'description' => 'Shown once when the key is issued. It signs every request the shop sends and verifies every payment the proxy reports back. Defining <code>IMPERA_PPH_SECRET</code> in <code>wp-config.php</code> overrides this field.',
-            'default'     => '',
+            'placeholder' => 'impera1.…',
+            'css'         => 'min-height: 80px; font-family: monospace;',
         ],
         'checkout_flow'         => [
             'title'       => 'Checkout flow',

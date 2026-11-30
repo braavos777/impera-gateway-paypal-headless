@@ -8,6 +8,8 @@ declare(strict_types=1);
 namespace ImperaPayPalHl\Modules\PayPalGateway;
 
 use ImperaPayPalHl\Core\Contract\LoggerInterface;
+use ImperaPayPalHl\Core\ShopConnect\ConnectionString;
+use ImperaPayPalHl\Core\Support\ShopKey;
 use ImperaPayPalHl\Modules\PayPalGateway\Exceptions\PaymentProcessException;
 use ImperaPayPalHl\Modules\PayPalGateway\Exceptions\PaymentUnknownException;
 use ImperaPayPalHl\Modules\PayPalGateway\UseCases\PaymentReconciler;
@@ -15,7 +17,9 @@ use ImperaPayPalHl\Modules\PayPalGateway\Exceptions\RefundProcessException;
 use ImperaPayPalHl\Modules\PayPalGateway\UseCases\OrderCompletionService;
 use ImperaPayPalHl\Modules\PayPalGateway\UseCases\PaymentProcessor;
 use ImperaPayPalHl\Modules\PayPalGateway\UseCases\RefundProcessor;
+use InvalidArgumentException;
 use Throwable;
+use WC_Admin_Settings;
 use WC_Order;
 use WC_Payment_Gateway;
 use WP_Error;
@@ -250,10 +254,50 @@ class PayPalGateway extends WC_Payment_Gateway
 
     public function init_form_fields()
     {
+        $fields = $this->config['payment_fields'];
+
+        // The string itself is never stored or shown back: only what it set up.
+        if (isset($fields['connection'])) {
+            $fields['connection']['description'] .= ShopKey::isConfigured()
+                ? sprintf(
+                    '<br><strong>Now:</strong> proxy <code>%s</code>, key <code>%s</code>.',
+                    esc_html($this->gatewaySettings->getProxyDomain()),
+                    esc_html(ShopKey::keyId())
+                )
+                : '<br><strong>Not set:</strong> the gateway is hidden at the checkout until a connection string is saved.';
+        }
+
         $this->form_fields = apply_filters(
             'woocommerce_' . $this->id . '_form_fields',
-            $this->config['payment_fields']
+            $fields
         );
+    }
+
+    /**
+     * Called by WC_Settings_API::process_admin_options() for the `connection`
+     * field: a valid string sets the proxy domain and the shop key in the
+     * settings being saved; the string itself is not kept. Empty keeps what
+     * is stored.
+     */
+    public function validate_connection_field($key, $value): string
+    {
+        $raw = is_scalar($value) ? trim(wp_unslash((string) $value)) : '';
+
+        if ($raw === '') {
+            if (!ShopKey::isConfigured()) {
+                WC_Admin_Settings::add_error('Paste the connection string issued for this shop on the proxy.');
+            }
+
+            return '';
+        }
+
+        try {
+            $this->settings = ShopKey::applyConnection($this->settings, $raw);
+        } catch (InvalidArgumentException $e) {
+            WC_Admin_Settings::add_error(ConnectionString::message($e->getMessage()));
+        }
+
+        return '';
     }
 
     /**
